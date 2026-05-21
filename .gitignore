@@ -1,0 +1,24 @@
+# Config with API keys
+config.json
+.env
+
+# Logs
+logs/
+
+# Temp files (voice downloads)
+temp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# Telegram offset
+telegram_offset.txt
+
+# Sub-repositories
+ObsidianStorage/
