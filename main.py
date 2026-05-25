@@ -30,26 +30,21 @@ from telegram_bot import TelegramBot, TelegramFeedback
 from llm_router import route_query, ask_llm_direct
 from handler_registry import dispatch, is_registered
 from utils.git_sync import git_pull, git_push
-from utils.file_helpers import (
-    get_available_files, full_path,
-    get_recent_tasks, get_recent_finance
-)
+from utils.file_helpers import get_available_files, full_path
 from utils import audit
 
 # Импортируем handlers для регистрации через @register
 import handlers  # noqa: F401
 
-from handlers.search_handler import handle_search
 from handlers.voice_handler import handle_voice
-from handlers.digest_handler import (
-    generate_daily_digest, generate_tasks_summary, generate_movies_summary
-)
 from handlers.callback_handler import (
     store_pending, handle_callback_query,
     build_preview, build_confirm_keyboard,
     is_awaiting_edit, pop_awaiting_edit, pop_pending,
 )
-from utils.vision import analyze_image, VisionResult
+from commands import handle_command
+from photo_processor import handle_photo
+from menu_controller import send_menu
 
 
 # ─── Логирование ────────────────────────────────────────────
@@ -135,6 +130,37 @@ def execute_actions(bot: TelegramBot, actions: list[dict], chat_id: int,
 
             from utils.vision import VisionResult
             vision = VisionResult(vision_data)
+
+            # Если по результатам vision рекомендовано добавление транзакции чека
+            if vision.action == "finance" or vision.type == "receipt":
+                fin_params = vision.to_finance_params(user_hint=caption)
+                # Прикрепляем ссылку на фото чека к описанию транзакции
+                fin_params["description"] = f"{fin_params['description']} {obs_link}"
+                
+                from handlers.finance_handler import handle_finance
+                success, target = handle_finance(fin_params, available_files=available_files)
+                if success and target:
+                    audit.log_action("finance", target, f"{fin_params['description']}", user_text)
+                    changes_made = True
+                    done_targets.append(target)
+                    continue
+
+            # Если рекомендовано заведение задачи из фото
+            elif vision.action == "add_task":
+                task_data = {
+                    "task_text": f"{vision.title} {obs_link}",
+                    "due_date": None,
+                    "subtasks": []
+                }
+                from handlers.task_handler import handle_add_task
+                success, target = handle_add_task(task_data, available_files=available_files)
+                if success and target:
+                    audit.log_action("add_task", target, task_data["task_text"], user_text)
+                    changes_made = True
+                    done_targets.append(target)
+                    continue
+
+            # По умолчанию сохраняем как обычную заметку в 00_Inbox.md
             target = _save_photo_note(vision, filename, obs_link, available_files, caption)
 
             audit.log_action("photo", target, vision.title, user_text)
@@ -185,7 +211,28 @@ def execute_actions(bot: TelegramBot, actions: list[dict], chat_id: int,
         # Редактируем preview-сообщение или шлём новое
         targets_str = ", ".join(f"`{t}`" for t in done_targets)
         reply_block = ("\n\n🤖 " + "\n".join(f"• {r}" for r in replies)) if replies else ""
-        final_text = f"✅ *Готово!* Записано в {targets_str}{reply_block}"
+        
+        # Добавляем богатый контекст
+        rich_info = []
+        for action_dict in actions:
+            act = action_dict.get("action")
+            if act == "finance":
+                from utils.file_helpers import get_expenses_today
+                today_exp = get_expenses_today()
+                rich_info.append(f"💸 *Траты за сегодня:* `{today_exp:.2f} BYN`")
+            elif act == "add_task":
+                from handlers.task_handler import get_interactive_tasks
+                task_count = len(get_interactive_tasks(limit=200))
+                rich_info.append(f"📋 *Всего задач в работе:* `{task_count}`")
+            elif act == "log_habit":
+                habit_name = (action_dict.get("habit") or action_dict.get("title") or "").strip()
+                if habit_name:
+                    from handlers.habit_handler import get_streak
+                    streak = get_streak(habit_name)
+                    rich_info.append(f"🔥 *Стрик по «{habit_name}»:* `{streak} дн.`")
+                    
+        rich_block = ("\n\n" + "\n".join(rich_info)) if rich_info else ""
+        final_text = f"✅ *Готово!* Записано в {targets_str}{reply_block}{rich_block}"
 
         if preview_message_id:
             bot.edit_message(chat_id, preview_message_id, final_text)
@@ -220,7 +267,18 @@ def process_message(bot: TelegramBot, chat_id: int, text: str,
     llm_responses = route_query(text, chat_id=chat_id)
 
     if not llm_responses:
-        feedback.update("❌ `Не удалось обработать запрос.`")
+        error_msg = (
+            "🤔 *Не удалось распознать запрос.*\n\n"
+            "Попробуйте переформулировать его точнее.\n"
+            "📝 *Примеры для ввода:*\n"
+            "• _«добавь задачу сделать уборку»_\n"
+            "• _«купил кофе 5 руб»_\n"
+            "• _«посмотрел фильм Начало»_\n"
+            "• _«зарядка выполнена»_\n"
+            "• _«вес 78.5»_\n\n"
+            "Или введите `/menu` для перехода к главному меню-дашборду."
+        )
+        feedback.update(error_msg)
         return
 
     # Если только ask_llm — выполняем сразу, без подтверждения
@@ -256,279 +314,7 @@ def process_message(bot: TelegramBot, chat_id: int, text: str,
     )
 
 
-# ─── Обработка изображений ──────────────────────────────────
 
-def handle_photo(bot: TelegramBot, chat_id: int, photo_list: list,
-                 caption: str = "", available_files: list[str] | None = None):
-    """
-    Обработка фото:
-    1. Скачиваем фото в Attachments/
-    2. Анализируем vision LLM
-    3. Показываем результат + кнопки [✅ Сохранить] [❌ Отмена]
-    4. После подтверждения — запись в vault + git push
-    """
-    files = available_files or get_available_files()
-
-    # ─ 1. Скачиваем фото ─
-    feedback = TelegramFeedback(bot, chat_id)
-    feedback.update("📥 `Скачиваю изображение...`")
-
-    best_photo = photo_list[-1]
-    file_id = best_photo["file_id"]
-
-    attachments_dir = os.path.join(get_vault_path(), "Attachments")
-    os.makedirs(attachments_dir, exist_ok=True)
-
-    filename = f"photo_{int(time.time())}.jpg"
-    save_path = os.path.join(attachments_dir, filename)
-
-    if not bot.download_file(file_id, save_path):
-        feedback.update("❌ `Ошибка скачивания фото.`")
-        return
-
-    # ─ 2. Vision-анализ ─
-    feedback.update("🔍 `Анализирую изображение...`")
-    vision = analyze_image(save_path, user_hint=caption)
-
-    if vision is None:
-        # Fallback: сохраняем без анализа
-        audit.log_action("photo", f"Attachments/{filename}", filename, caption)
-        feedback.update(f"✅ *Фото сохранено* (vision недоступен): `Attachments/{filename}`")
-        git_push(f"Bot: фото {filename}")
-        return
-
-    # ─ 3. Preview + кнопки подтверждения ─
-    feedback.delete()
-
-    preview = _build_photo_preview(vision, filename, caption)
-    uid = uuid.uuid4().hex[:12]
-    confirm_id = f"confirm:photo:{uid}"
-    cancel_id  = f"cancel:photo:{uid}"
-
-    keyboard = build_confirm_keyboard(confirm_id, cancel_id)
-    result = bot.send_inline_keyboard(chat_id, preview, keyboard)
-    if result is None:
-        # Не удалось отправить preview — сохраняем тихо
-        _save_photo_note(vision, filename, obsidian_link, files, caption)
-        audit.log_action("photo", "00_Inbox.md", vision.title, caption)
-        git_push(f"Bot: фото {filename}")
-        return
-
-    # Сохраняем pending с action="_photo" для callback handler
-    photo_actions = [{
-        "action": "_photo",
-        "filename": filename,
-        "obsidian_link": obsidian_link,
-        "vision": vision.raw,
-        "caption": caption,
-    }]
-    store_pending(
-        callback_id=confirm_id,
-        actions=photo_actions,
-        chat_id=chat_id,
-        user_text=caption or f"Фото {filename}",
-        available_files=files,
-    )
-
-
-def _build_photo_preview(vision: VisionResult, filename: str, caption: str) -> str:
-    """Строит Telegram-превью после vision-анализа."""
-    type_emojis = {
-        "receipt": "🧾", "document": "📄", "screenshot": "🖥️",
-        "note_handwritten": "✏️", "book_page": "📖", "whiteboard": "📊",
-        "food": "🍲", "product": "📦", "person": "🧑",
-        "place": "🏔️", "meme": "😄", "art": "🎨", "photo": "📸",
-    }
-    emoji = type_emojis.get(vision.type, "📸")
-
-    lines = [
-        f"{emoji} *{vision.title}*",
-        f"_Тип: {vision.type}_",
-        "",
-        vision.description,
-    ]
-
-    if vision.extracted_text:
-        preview_text = vision.extracted_text[:150]
-        if len(vision.extracted_text) > 150:
-            preview_text += "..."
-        lines += ["", "📝 *Текст:*", f"```{preview_text}```"]
-
-    if vision.tags:
-        lines += ["", " ".join(vision.tags)]
-
-    action_labels = {
-        "finance":   "💰 Предложено записать как трату",
-        "save_note": "💾 Сохранить заметку",
-        "add_task":  "📝 Добавить задачу",
-        "add_media": "🎥 Добавить медиа",
-    }
-    lines += ["", f"→ {action_labels.get(vision.action, '💾 Сохранить')}"]
-
-    if caption:
-        lines += ["", f"_Подпись: {caption}_"]
-
-    lines += ["", f"`{filename}`"]
-    return "\n".join(lines)
-
-
-def _save_photo_note(vision: VisionResult, filename: str,
-                     obsidian_link: str, available_files: list[str],
-                     caption: str = "") -> str:
-    """Записывает заметку по результату vision-анализа. Возвращает target файл."""
-    from handlers.note_handler import handle_write_to_file
-
-    note_content = vision.to_obsidian_note(obsidian_link)
-    if caption and caption not in note_content:
-        note_content += f"\n\n_Подпись: {caption}_"
-
-    target = "00_Inbox.md"
-    handle_write_to_file(
-        {"target_file": target, "content": note_content},
-        available_files=available_files,
-    )
-    return target
-
-
-# ─── Slash-команды ──────────────────────────────────────────
-
-def handle_command(bot: TelegramBot, chat_id: int, text: str) -> bool:
-    """Обрабатывает slash-команды. Возвращает True если команда обработана."""
-    cmd = text.strip().split()[0].lower()
-    args = text.strip()[len(cmd):].strip()
-
-    if cmd in ("/help", "/start"):
-        bot.send_message(chat_id, _help_text())
-        return True
-
-    if cmd == "/search":
-        if not args:
-            bot.send_message(chat_id, "❌ Укажите запрос: `/search финансы`")
-        else:
-            # 4.2 RAG поиск — TF-IDF по всему vault
-            from utils.embeddings import search, format_search_results
-            results = search(args, top_k=5)
-            msg = format_search_results(args, results)
-            # Если в vault-секции нет TF-IDF — фаллбек на старый Grep-поиск
-            if not results:
-                msg = handle_search(args)
-            bot.send_message(chat_id, msg)
-        return True
-
-    if cmd == "/tasks":
-        bot.send_message(chat_id, generate_tasks_summary())
-        return True
-
-    if cmd == "/finance":
-        from handlers.finance_handler import get_finance_summary
-        bot.send_message(chat_id, get_finance_summary())
-        return True
-
-    if cmd == "/movies":
-        bot.send_message(chat_id, generate_movies_summary())
-        return True
-
-    if cmd == "/digest":
-        bot.send_message(chat_id, generate_daily_digest())
-        return True
-
-    if cmd == "/history":
-        limit = int(args) if args.isdigit() else 10
-        bot.send_message(chat_id, audit.format_history(limit=limit))
-        return True
-
-    if cmd == "/undo":
-        if args.isdigit():
-            # Undo по ID из аудит-лога
-            result = audit.perform_undo_by_id(int(args))
-        else:
-            # Undo последнего действия
-            records = audit.get_recent(limit=1)
-            if records:
-                result = audit.perform_undo_by_id(records[0]["id"])
-            else:
-                result = "↩️ _История действий пуста._"
-        bot.send_message(chat_id, result)
-        return True
-
-    if cmd == "/clear":
-        # 4.1 Очистка истории разговора
-        from utils.conversation import clear_history
-        clear_history(chat_id)
-        bot.send_message(chat_id, "🧹 _История разговора очищена._")
-        return True
-
-    if cmd == "/reminders":
-        from handlers.reminder_handler import format_reminders
-        bot.send_message(chat_id, format_reminders())
-        return True
-
-    if cmd == "/bookmarks":
-        from handlers.bookmark_handler import get_recent_bookmarks, search_bookmarks
-        if args:
-            bot.send_message(chat_id, search_bookmarks(args))
-        else:
-            bot.send_message(chat_id, get_recent_bookmarks())
-        return True
-
-    if cmd == "/books":
-        from handlers.book_handler import get_books_summary
-        bot.send_message(chat_id, get_books_summary(args or None))
-        return True
-
-    if cmd == "/habits":
-        from handlers.habit_handler import get_habit_stats
-        bot.send_message(chat_id, get_habit_stats())
-        return True
-
-    if cmd == "/stats":
-        from handlers.stats_handler import handle_stats_command
-        days = int(args) if args.isdigit() else 30
-        handle_stats_command(bot, chat_id, days=days)
-        return True
-
-    if cmd == "/weekly":
-        from handlers.stats_handler import generate_weekly_report
-        bot.send_message(chat_id, generate_weekly_report())
-        return True
-
-    return False
-
-
-def _help_text() -> str:
-    return (
-        "🧠 *Obsidian Manager — Команды*\n\n"
-        "📝 Просто напишите текст — бот сам определит действие:\n"
-        "• _Задача_ → добавит в проект\n"
-        "• _Финансы_ → запишет трату\n"
-        "• _Фильм/сериал_ → создаст карточку\n"
-        "• _Книга_ → запишет в трекер книг\n"
-        "• _Напомни_ → создаст напоминание\n"
-        "• _Ссылка_ → сохранит закладку\n"
-        "• _Сделал спорт_ → отметит привычку\n"
-        "• _Заметка_ → сохранит текст\n"
-        "• _Вопрос_ → ответит как ассистент\n\n"
-        "🎤 Голосовые распознаются автоматически\n"
-        "📸 Фото — анализируются vision LLM\n\n"
-        "*Команды:*\n"
-        "/search `запрос` — 🔍 Поиск по заметкам\n"
-        "/tasks — 📋 Незавершённые задачи\n"
-        "/finance — 💰 Финансовая сводка\n"
-        "/movies — 🎬 Последние фильмы\n"
-        "/books — 📚 Трекер книг\n"
-        "/habits — 🔥 Привычки на этой неделе\n"
-        "/reminders — ⏰ Предстоящие напоминания\n"
-        "/bookmarks — 🔖 Последние закладки\n"
-        "/bookmarks `запрос` — 🔍 Поиск закладок\n"
-        "/digest — 📋 Дневной дайджест\n"
-        "/stats — 📊 Аналитический дашборд за 30 дней\n"
-        "/stats `N` — 📊 Аналитический дашборд за N дней\n"
-        "/weekly — 📊 Еженедельный дайджест успехов\n"
-        "/history — 📜 История действий\n"
-        "/undo — ↩️ Отменить последнее\n"
-        "/undo `N` — ↩️ Отменить действие #N\n"
-        "/help — ❓ Эта справка"
-    )
 
 
 # ─── Обработка одного update ────────────────────────────────
@@ -592,6 +378,12 @@ def process_update(bot: TelegramBot, update: dict,
 
     logger.info(f"Сообщение: {text[:60]}...")
 
+    from handlers.quick_finance import is_awaiting_spend, process_spend_input
+    if not text.startswith("/") and is_awaiting_spend(chat_id):
+        process_spend_input(bot, chat_id, text, available_files)
+        bot.save_offset(update_id)
+        return
+
     if text.startswith("/") and text.split()[0].lower() == "/cancel":
         # /cancel в режиме редактирования
         edit_state = pop_awaiting_edit(chat_id)
@@ -621,10 +413,80 @@ def process_update(bot: TelegramBot, update: dict,
     bot.save_offset(update_id)
 
 
+def check_evening_checkin(bot: TelegramBot):
+    """Проверяет время и отправляет вечерний опрос по привычкам и настроению в 22:00."""
+    import os
+    import time
+    from datetime import datetime
+    from config import get_allowed_user_id
+    
+    now = datetime.now()
+    if now.hour != 22:
+        return
+        
+    # Путь к файлу-маркеру
+    marker_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp")
+    os.makedirs(marker_dir, exist_ok=True)
+    marker_path = os.path.join(marker_dir, "evening_checkin.last")
+    today_str = now.strftime("%Y-%m-%d")
+    
+    if os.path.exists(marker_path):
+        with open(marker_path, "r", encoding="utf-8") as f:
+            last_date = f.read().strip()
+        if last_date == today_str:
+            return
+            
+    # Записываем маркер, чтобы не триггерить повторно сегодня
+    with open(marker_path, "w", encoding="utf-8") as f:
+        f.write(today_str)
+        
+    # Формируем опрос
+    from handlers.habit_handler import get_habits_today_status
+    completed, uncompleted = get_habits_today_status()
+    
+    user_id = get_allowed_user_id()
+    text = "🌙 *Добрый вечер! Как прошёл день?*\n\n"
+    
+    keyboard = {"inline_keyboard": []}
+    if uncompleted:
+        text += f"Сегодня ещё не отмечены следующие привычки:\n" + "\n".join(f"• {h}" for h in uncompleted) + "\n\n"
+        for h in uncompleted:
+            keyboard["inline_keyboard"].append([{"text": f"✅ {h}", "callback_data": f"habit_check:{h}"}])
+    else:
+        text += "🎉 *Все привычки на сегодня выполнены! Ты супер!* 🔥\n\n"
+        
+    text += "Как вы себя чувствуете физически и морально? Выберите настроение:"
+    
+    keyboard["inline_keyboard"].extend([
+        [
+            {"text": "😊 Отлично", "callback_data": "mood:excelent"},
+            {"text": "😐 Нормально", "callback_data": "mood:good"}
+        ],
+        [
+            {"text": "😴 Устал", "callback_data": "mood:tired"},
+            {"text": "😰 Плохо", "callback_data": "mood:bad"}
+        ],
+        [
+            {"text": "⏭️ Пропустить", "callback_data": "menu:main"}
+        ]
+    ])
+    
+    bot.send_message(user_id, text, reply_markup=keyboard)
+
+
 # ─── Главный цикл ───────────────────────────────────────────
 
 def main():
     """Long polling → route → confirm → execute → git push."""
+    import msvcrt
+    try:
+        global _lock_file
+        _lock_file = open("bot.lock", "w")
+        msvcrt.locking(_lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+    except (OSError, IOError):
+        print("🚨 Ошибка: Ещё один экземпляр бота уже запущен! Завершение работы.")
+        sys.exit(1)
+
     setup_logging()
     logger.info("=" * 50)
     logger.info("Запуск Obsidian Manager (long polling)")
@@ -655,6 +517,12 @@ def main():
             # Проверяем напоминания каждый цикл
             from handlers.reminder_handler import check_due_reminders
             check_due_reminders(bot, get_allowed_user_id())
+
+            # Вечерний опрос по привычкам (22:00)
+            try:
+                check_evening_checkin(bot)
+            except Exception as e:
+                logger.error(f"Ошибка вечернего чекина: {e}")
 
             for update in updates:
                 try:

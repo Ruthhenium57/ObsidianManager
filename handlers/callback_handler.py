@@ -370,6 +370,141 @@ def handle_callback_query(bot, callback_query: dict,
         from handlers.stats_handler import handle_stats_command
         handle_stats_command(bot, chat_id, days=days)
 
+    # ─── Интерактивные задачи ───
+    elif data.startswith("task_done:"):
+        _, task_id, page = data.split(":")
+        page = int(page)
+        from handlers.task_handler import complete_task_by_id, send_tasks_page
+        success, f, text = complete_task_by_id(task_id)
+        if success:
+            bot.answer_callback_query(callback_id, f"✅ Выполнено: {text[:40]}")
+            send_tasks_page(bot, chat_id, page=page, edit_message_id=message_id)
+        else:
+            bot.answer_callback_query(callback_id, "❌ Задача не найдена", show_alert=True)
+
+    elif data.startswith("task_delete:"):
+        _, task_id, page = data.split(":")
+        page = int(page)
+        from handlers.task_handler import delete_task_by_id, send_tasks_page
+        success, f, text = delete_task_by_id(task_id)
+        if success:
+            bot.answer_callback_query(callback_id, f"🗑️ Удалено: {text[:40]}")
+            send_tasks_page(bot, chat_id, page=page, edit_message_id=message_id)
+        else:
+            bot.answer_callback_query(callback_id, "❌ Задача не найдена", show_alert=True)
+
+    elif data.startswith("tasks_page:"):
+        _, page = data.split(":")
+        page = int(page)
+        from handlers.task_handler import send_tasks_page
+        bot.answer_callback_query(callback_id, "🔄 Загрузка...")
+        send_tasks_page(bot, chat_id, page=page, edit_message_id=message_id)
+
+    # ─── Главное меню ───
+    elif data.startswith("menu:"):
+        action = data.split(":")[1]
+        
+        if action == "main":
+            from main import send_menu
+            send_menu(bot, chat_id, edit_message_id=message_id)
+            
+        elif action == "tasks":
+            from handlers.task_handler import send_tasks_page
+            send_tasks_page(bot, chat_id, page=1, edit_message_id=message_id)
+            
+        elif action == "spend":
+            from handlers.quick_finance import send_quick_spend_categories
+            send_quick_spend_categories(bot, chat_id, edit_message_id=message_id)
+            
+        elif action == "stats":
+            bot.delete_message(chat_id, message_id)
+            from handlers.stats_handler import handle_stats_command
+            handle_stats_command(bot, chat_id, days=30)
+            
+        elif action == "habits":
+            from handlers.habit_handler import send_habits_check_menu
+            send_habits_check_menu(bot, chat_id, edit_message_id=message_id)
+            
+        elif action == "reminders":
+            from handlers.reminder_handler import format_reminders
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, format_reminders(), reply_markup=keyboard)
+            
+        elif action == "bookmarks":
+            from handlers.bookmark_handler import get_recent_bookmarks
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, get_recent_bookmarks(), reply_markup=keyboard)
+            
+        elif action == "movies":
+            from handlers.digest_handler import generate_movies_summary
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, generate_movies_summary(), reply_markup=keyboard)
+            
+        elif action == "books":
+            from handlers.book_handler import get_books_summary
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, get_books_summary(None), reply_markup=keyboard)
+            
+        elif action == "health":
+            from handlers.health_handler import get_health_menu
+            get_health_menu(bot, chat_id, edit_message_id=message_id)
+            
+        elif action == "digest":
+            from handlers.digest_handler import generate_daily_digest
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, generate_daily_digest(), reply_markup=keyboard)
+            
+        elif action == "sync":
+            bot.edit_message(chat_id, message_id, "🔄 *Синхронизация...*")
+            from utils.git_sync import git_pull, git_push
+            pull_ok, pull_msg = git_pull()
+            push_ok, push_msg = git_push("Auto: Ручная синхронизация из меню")
+            status_text = (
+                "🔄 *Синхронизация завершена*\n\n"
+                f"📥 Git Pull: {'✅ OK' if pull_ok else f'❌ Ошибка: {pull_msg}'}\n"
+                f"📤 Git Push: {'✅ OK' if push_ok else f'❌ Ошибка: {push_msg}'}\n"
+            )
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, status_text, reply_markup=keyboard)
+            
+        elif action == "help":
+            from main import _help_text
+            keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+            bot.edit_message(chat_id, message_id, _help_text(), reply_markup=keyboard)
+
+    # ─── Быстрая отметка привычек ───
+    elif data.startswith("habit_check:"):
+        _, habit_name = data.split(":", 1)
+        from handlers.habit_handler import _log_completion, get_streak_celebration, send_habits_check_menu
+        _log_completion(habit_name)
+        celebration = get_streak_celebration(habit_name)
+        bot.answer_callback_query(callback_id, f"✅ {habit_name} отмечен!\n{celebration}", show_alert=True)
+        send_habits_check_menu(bot, chat_id, edit_message_id=message_id)
+
+    # ─── Быстрая трата ───
+    elif data.startswith("spend_cat:"):
+        _, category = data.split(":")
+        from handlers.quick_finance import start_spend_session
+        start_spend_session(bot, chat_id, category, callback_id, message_id)
+
+    # ─── Быстрый ввод настроения ───
+    elif data.startswith("mood:"):
+        _, mood_status = data.split(":")
+        mood_mapping = {
+            "excelent": "Отличное 😊",
+            "good": "Нормальное 😐",
+            "tired": "Усталость 😴",
+            "bad": "Плохое 😰"
+        }
+        mood_text = mood_mapping.get(mood_status, "Нормальное 😐")
+        from handlers.health_handler import log_mood_today, get_health_menu
+        log_mood_today(mood_text)
+        bot.answer_callback_query(callback_id, f"✅ Записано настроение: {mood_text}")
+        get_health_menu(bot, chat_id, edit_message_id=message_id)
+
+    elif data == "noop":
+        bot.answer_callback_query(callback_id, "")
+
     else:
         bot.answer_callback_query(callback_id, "Неизвестная команда")
         logger.warning(f"Unknown callback data: {data}")

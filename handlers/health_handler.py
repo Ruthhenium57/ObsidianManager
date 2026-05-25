@@ -146,3 +146,37 @@ def handle_track_health(data: dict, **kwargs) -> tuple[bool, str | None]:
     except Exception as e:
         logger.error(f"Не удалось сохранить лог здоровья: {e}")
         return False, None
+
+
+def get_health_menu(bot, chat_id: int, edit_message_id: int = None):
+    """Отправляет меню здоровья и самочувствия с быстрыми кнопками настроения."""
+    text = (
+        "🏥 *Здоровье и Самочувствие*\n\n"
+        "Как вы чувствуете себя сегодня? Выберите настроение для быстрой фиксации:"
+    )
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "😊 Отлично", "callback_data": "mood:excelent"},
+                {"text": "😐 Нормально", "callback_data": "mood:good"}
+            ],
+            [
+                {"text": "😴 Устал", "callback_data": "mood:tired"},
+                {"text": "😰 Плохо", "callback_data": "mood:bad"}
+            ],
+            [
+                {"text": "🏠 Главное меню", "callback_data": "menu:main"}
+            ]
+        ]
+    }
+    
+    if edit_message_id:
+        bot.edit_message(chat_id, edit_message_id, text, reply_markup=keyboard)
+    else:
+        bot.send_message(chat_id, text, reply_markup=keyboard)
+
+
+def log_mood_today(mood_text: str) -> bool:
+    """Записывает настроение за сегодняшний день в 05_Health.md."""
+    ok, _ = handle_track_health({"mood": mood_text})
+    return ok

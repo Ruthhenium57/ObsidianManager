@@ -3,7 +3,7 @@
 """
 import os
 import tempfile
-import requests
+from utils import http_client
 import logging
 
 from config import get_whisper_config
@@ -37,7 +37,7 @@ def transcribe_voice(voice_file_path: str) -> str | None:
                 "language": "ru",
                 "response_format": "text"
             }
-            response = requests.post(api_url, headers=headers, files=files, data=data, timeout=30)
+            response = http_client.post(api_url, headers=headers, files=files, data=data, timeout=30)
 
         if response.status_code == 200:
             text = response.text.strip()

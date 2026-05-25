@@ -72,6 +72,8 @@ def get_finance_summary() -> str:
 
     income = 0.0
     expense = 0.0
+    lent = 0.0
+    borrowed = 0.0
     current_month = time.strftime("%Y-%m")
 
     for r in records:
@@ -80,20 +82,32 @@ def get_finance_summary() -> str:
             ftype = r.get("type", "")
             if ftype == "Доход":
                 income += byn
-            elif ftype == "Расход":
+            elif ftype in ("Расход", "Рассрочка", "Подписка"):
                 expense += byn
+            elif ftype == "Дал_в_долг":
+                lent += byn
+            elif ftype == "Взял_в_долг":
+                borrowed += byn
         except (ValueError, TypeError):
             continue
 
-    balance = income - expense
+    # Баланс на руках (доступный кэш)
+    balance = (income + borrowed) - (expense + lent)
     sign = "+" if balance >= 0 else ""
 
     lines = [
-        "💰 *Финансовая сводка*",
+        "💰 *Финансовая сводка (текущий месяц)*",
         f"🟢 Доходы: {income:.2f} BYN",
         f"🔴 Расходы: {expense:.2f} BYN",
-        f"📊 Баланс: {sign}{balance:.2f} BYN",
+    ]
+    if lent > 0:
+        lines.append(f"🤝 Дано в долг: {lent:.2f} BYN")
+    if borrowed > 0:
+        lines.append(f"💸 Взято в долг: {borrowed:.2f} BYN")
+        
+    lines.extend([
+        f"📊 Баланс на руках: {sign}{balance:.2f} BYN",
         "",
         f"_Записей: {len(records)}_"
-    ]
+    ])
     return "\n".join(lines)

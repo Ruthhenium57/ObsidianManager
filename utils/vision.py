@@ -13,7 +13,7 @@ import mimetypes
 import os
 import re
 
-import requests
+from utils import http_client
 
 from config import get_openrouter_key, get_vision_model, get_proxy
 
@@ -58,6 +58,13 @@ _SYSTEM_PROMPT = """Ты — ассистент для анализа изобр
 
 # ─── Pydantic-like result ────────────────────────────────────
 
+# Типы, для которых action автоматически переопределяется
+_ACTION_OVERRIDES = {
+    "receipt": "finance",
+    "food": "finance",
+}
+
+
 class VisionResult:
     """Результат vision-анализа."""
     def __init__(self, data: dict):
@@ -66,7 +73,11 @@ class VisionResult:
         self.description: str = data.get("description", "")
         self.extracted_text: str | None = data.get("extracted_text")
         self.tags: list[str] = data.get("tags", [])
-        self.action: str = data.get("action", "save_note")
+        raw_action: str = data.get("action", "save_note")
+        # Принудительный override: чек/еда → всегда finance
+        self.action: str = _ACTION_OVERRIDES.get(self.type, raw_action)
+        if self.action != raw_action:
+            logger.debug(f"VisionResult: action override {raw_action!r} → {self.action!r} (type={self.type!r})")
         self.raw: dict = data
 
     def to_obsidian_note(self, image_link: str) -> str:
@@ -116,6 +127,136 @@ class VisionResult:
             "raw_text": self.extracted_text or self.description,
         }
 
+    def to_finance_params(self, user_hint: str = "") -> dict:
+        """
+        Извлекает финансовые параметры (amount, currency, category, description)
+        из результатов анализа чека для автоматической записи.
+
+        Args:
+            user_hint: Подпись пользователя к фото (caption) — используется для
+                       определения типа долга и контрагента.
+        """
+        import re
+        
+        text_to_search = f"{self.title} {self.description} {self.extracted_text or ''}".lower()
+        hint = user_hint.strip().lower()
+        
+        # ─── Определение fin_type из подписи ───
+        # Ключевые слова для «Дал в долг» (я заплатил за кого-то)
+        _gave_debt_kw = [
+            "дал в долг", "в долг", "долг", "одолжил", "дал",
+            "заплатил за", "оплатил за",
+        ]
+        # Ключевые слова для «Взял в долг» (мне дали в долг)
+        _took_debt_kw = [
+            "взял в долг", "занял", "взял", "мне дали в долг",
+        ]
+        # Ключевые слова для «Доход»
+        _income_kw = [
+            "доход", "зарплата", "получил", "перевод", "income",
+        ]
+
+        fin_type = "Расход"  # дефолт
+        counterparty = ""
+
+        if hint:
+            if any(kw in hint for kw in _took_debt_kw):
+                fin_type = "Взял_в_долг"
+            elif any(kw in hint for kw in _gave_debt_kw):
+                fin_type = "Дал_в_долг"
+            elif any(kw in hint for kw in _income_kw):
+                fin_type = "Доход"
+
+            # Пытаемся извлечь контрагента — первое слово с заглавной буквы после ключевого слова
+            # Пример: «долг Коля», «дал Максиму», «взял у Пети»
+            cp_match = re.search(
+                r"(?:долг|дал|взял|одолжил|заплатил за|оплатил за|у|от|для)\s+([А-ЯA-Z][а-яa-z]+)",
+                user_hint,  # ищем с оригинальным регистром
+            )
+            if cp_match:
+                counterparty = cp_match.group(1)
+        
+        # ─── Регулярные выражения для поиска сумм и валют ───
+        currency_map = {
+            "byn": "BYN",
+            "руб": "BYN",
+            "р.": "BYN",
+            "rub": "RUB",
+            "usd": "USD",
+            "$": "USD",
+            "eur": "EUR",
+            "€": "EUR"
+        }
+        
+        amount = 0.0
+        currency = "BYN"  # Дефолт для Беларуси
+        
+        # Шаблоны поиска
+        patterns = [
+            r"(\d+(?:[.,]\d+)?)\s*(byn|руб|rub|usd|\$|eur|€|р\.)",
+            r"(byn|руб|rub|usd|\$|eur|€)\s*(\d+(?:[.,]\d+)?)",
+            r"(?:сумма|итого|total|spent)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)"
+        ]
+        
+        for pattern in patterns:
+            for match in re.finditer(pattern, text_to_search):
+                groups = match.groups()
+                val1 = groups[0]
+                val2 = groups[1] if len(groups) > 1 else None
+                
+                try:
+                    if val2:
+                        if val2.strip() in currency_map:
+                            amount = float(val1.replace(",", "."))
+                            currency = currency_map[val2.strip()]
+                            break
+                        elif val1.strip() in currency_map:
+                            amount = float(val2.replace(",", "."))
+                            currency = currency_map[val1.strip()]
+                            break
+                    else:
+                        amount = float(val1.replace(",", "."))
+                        break
+                except ValueError:
+                    continue
+            if amount > 0:
+                break
+                
+        if amount <= 0:
+            match = re.search(r"(?:сумма|итого|spent|total)\D*(\d+(?:[.,]\d+)?)", text_to_search)
+            if match:
+                try:
+                    amount = float(match.group(1).replace(",", "."))
+                except ValueError:
+                    pass
+                    
+        # ─── Определение категории ───
+        category = "Прочее"
+        category_keywords = {
+            "Еда": ["еда", "kfc", "доставка", "продукты", "ресторан", "кафе", "пицца", "суши", "бургер", "food", "#food", "кофе", "tea", "coffee"],
+            "Покупки": ["покупка", "одежда", "обувь", "техника", "purchase", "shopping", "#purchases"],
+            "Здоровье": ["аптека", "врач", "лекарства", "здоровье", "health", "#health", "медицина"],
+            "Транспорт": ["такси", "автобус", "метро", "бензин", "заправка", "транспорт", "taxi", "car"],
+            "Жилье": ["коммуналка", "аренда", "свет", "вода", "интернет", "быт", "home", "#home"],
+            "Развлечения": ["кино", "театр", "игры", "подписка", "развлечения", "hobby", "#hobby", "entertainment"]
+        }
+        
+        for cat, keywords in category_keywords.items():
+            if any(kw in text_to_search for kw in keywords):
+                category = cat
+                break
+                
+        result = {
+            "fin_type": fin_type,
+            "category": category,
+            "amount": amount,
+            "currency": currency,
+            "description": self.title,
+        }
+        if counterparty:
+            result["counterparty"] = counterparty
+        return result
+
     def __repr__(self) -> str:
         return f"VisionResult(type={self.type!r}, title={self.title!r}, tags={self.tags})"
 
@@ -145,29 +286,76 @@ def _encode_image(image_path: str) -> tuple[str, str]:
     return data_uri, mime_type
 
 
+def _try_repair_truncated_json(text: str) -> dict | None:
+    """
+    Пытается восстановить оборванный JSON, закрывая незакрытые структуры.
+    Стратегия: находим последнее завершённое поле, закрываем JSON-объект.
+    """
+    # Обрезаем до последней полной строки или завершённого значения
+    # Убираем trailing незавершённую часть (незакрытые строки, обрывы)
+    truncated = text.strip()
+
+    # Попытка 1: закрыть объект добавив } или }}
+    for suffix in ("}", "}}", "\"}}", "\"}"):
+        try:
+            return json.loads(truncated + suffix)
+        except json.JSONDecodeError:
+            pass
+
+    # Попытка 2: обрезать до последней запятой и закрыть
+    # Ищем последнее корректное поле (k: v)
+    # Убираем всё после последнего полного поля
+    last_valid = truncated
+    for i in range(len(truncated) - 1, 0, -1):
+        ch = truncated[i]
+        if ch in (',', '{'):
+            candidate = truncated[:i] + "}"
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    logger.warning(f"Partial JSON repaired: trimmed {len(truncated) - i} chars")
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+
+    return None
+
+
 def _extract_json(text: str) -> dict | None:
-    """Извлекает JSON из ответа модели (может быть обёрнут в ```json)."""
-    # Пробуем прямой парсинг
+    """Извлекает JSON из ответа модели. Поддерживает обрезанные ответы."""
+    clean = text.strip()
+
+    # 1. Прямой парсинг
     try:
-        return json.loads(text.strip())
+        return json.loads(clean)
     except json.JSONDecodeError:
         pass
 
-    # Ищем JSON в markdown-блоке
-    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    # 2. JSON в markdown-блоке (```json ... ```)
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", clean, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(1))
         except json.JSONDecodeError:
             pass
 
-    # Ищем первый JSON-объект
-    match = re.search(r"\{.*\}", text, re.DOTALL)
+    # 3. Первый JSON-объект в тексте
+    match = re.search(r"\{.*\}", clean, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(0))
         except json.JSONDecodeError:
-            pass
+            # 4. Попытка починить обрезанный объект
+            partial = match.group(0)
+            repaired = _try_repair_truncated_json(partial)
+            if repaired:
+                return repaired
+
+    # 5. Попытка починить весь текст как обрезанный JSON
+    if clean.startswith("{"):
+        repaired = _try_repair_truncated_json(clean)
+        if repaired:
+            return repaired
 
     return None
 
@@ -185,9 +373,12 @@ def analyze_image(image_path: str, user_hint: str = "") -> VisionResult | None:
     """
     model = get_vision_model()
     api_key = get_openrouter_key()
-    proxy = get_proxy()
+    
+    # Трафик для Gemma/vision пускаем через прокси (по умолчанию локальный http://127.0.0.1:7890)
+    vision_proxy_url = os.environ.get("VISION_PROXY_URL") or os.environ.get("VISION_PROXY") or "http://127.0.0.1:7890"
+    proxy = {"http": vision_proxy_url, "https": vision_proxy_url}
 
-    logger.info(f"Vision analysis: {os.path.basename(image_path)} via {model}")
+    logger.info(f"Vision analysis: {os.path.basename(image_path)} via {model} (proxy: {vision_proxy_url})")
 
     try:
         data_uri, mime_type = _encode_image(image_path)
@@ -225,42 +416,64 @@ def analyze_image(image_path: str, user_hint: str = "") -> VisionResult | None:
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/ObsidianManager",
-        "X-Title": "ObsidianManager Bot",
+        "HTTP-Referer": "https://github.com/ObsidianStorage",
+        "X-Title": "ObsidianStorage Bot",
     }
 
-    try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            json=payload,
-            headers=headers,
-            proxies=proxy,
-            timeout=60,
-        )
+    import time
+    max_retries = 3
+    backoff = 2.0  # seconds
 
-        if resp.status_code != 200:
-            logger.error(f"Vision API error {resp.status_code}: {resp.text[:300]}")
-            return _fallback_result(image_path, f"API error {resp.status_code}")
+    for attempt in range(max_retries):
+        try:
+            resp = http_client.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                json=payload,
+                headers=headers,
+                proxies=proxy,
+                timeout=60,
+            )
 
-        result = resp.json()
-        raw_text = result["choices"][0]["message"]["content"]
-        logger.debug(f"Vision raw response: {raw_text[:200]}")
+            if resp.status_code == 429:
+                logger.warning(f"Vision API returned 429 (Rate Limit). Retrying in {backoff}s... (Attempt {attempt+1}/{max_retries})")
+                time.sleep(backoff)
+                backoff *= 2
+                continue
 
-        data = _extract_json(raw_text)
-        if not data:
-            logger.error(f"Failed to parse vision response as JSON: {raw_text[:200]}")
-            return _fallback_result(image_path, raw_text[:200])
+            if resp.status_code != 200:
+                logger.error(f"Vision API error {resp.status_code}: {resp.text[:300]}")
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
+                    backoff *= 2
+                    continue
+                return _fallback_result(image_path, f"API error {resp.status_code}")
 
-        vision = VisionResult(data)
-        logger.info(f"Vision result: type={vision.type}, title={vision.title!r}, action={vision.action}")
-        return vision
+            result = resp.json()
+            if not result or "choices" not in result or result["choices"] is None or len(result["choices"]) == 0:
+                logger.error(f"Vision API returned invalid JSON structure (no choices): {result}")
+                raise KeyError("choices missing or null in API response")
 
-    except requests.Timeout:
-        logger.error("Vision API timeout (>60s)")
-        return _fallback_result(image_path, "Таймаут анализа изображения")
-    except Exception as e:
-        logger.error(f"Vision analysis failed: {e}", exc_info=True)
-        return _fallback_result(image_path, str(e))
+            raw_text = result["choices"][0]["message"]["content"]
+            logger.debug(f"Vision raw response: {raw_text[:200]}")
+
+            data = _extract_json(raw_text)
+            if not data:
+                logger.error(f"Failed to parse vision response as JSON: {raw_text[:200]}")
+                return _fallback_result(image_path, raw_text[:200])
+
+            vision = VisionResult(data)
+            logger.info(f"Vision result: type={vision.type}, title={vision.title!r}, action={vision.action}")
+            return vision
+
+        except Exception as e:
+            logger.error(f"Vision analysis attempt {attempt+1} failed: {e}")
+            if attempt < max_retries - 1:
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+            return _fallback_result(image_path, str(e))
+
+    return _fallback_result(image_path, "Превышено количество попыток анализа")
 
 
 def _fallback_result(image_path: str, error_hint: str = "") -> VisionResult:

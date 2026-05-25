@@ -4,7 +4,7 @@
 """
 import os
 import time
-import requests
+from utils import http_client
 import logging
 
 from config import get_kinopoisk_key, get_tmdb_key, get_vault_path, get_proxy
@@ -49,7 +49,7 @@ def create_media_note(title: str, media_type: str, user_rating, user_review: str
     search_url = f"https://api.kinopoisk.dev/v1.4/movie/search?page=1&limit=1&query={title}"
     headers = {"X-API-KEY": get_kinopoisk_key(), "Accept": "application/json"}
     try:
-        res = requests.get(search_url, headers=headers, proxies=proxies, timeout=10)
+        res = http_client.get(search_url, headers=headers, proxies=proxies, timeout=10)
         res.raise_for_status()
         data = res.json()
         if data.get("docs"):
@@ -80,7 +80,7 @@ def create_media_note(title: str, media_type: str, user_rating, user_review: str
             tmdb_type = "tv" if media_type == "tv" else "movie"
             search_q = eng_name if eng_name else rus_name
             search_url = f"https://api.themoviedb.org/3/search/{tmdb_type}?api_key={tmdb_key}&query={search_q}&language=ru-RU"
-            res = requests.get(search_url, proxies=proxies, timeout=10)
+            res = http_client.get(search_url, proxies=proxies, timeout=10)
             res.raise_for_status()
             data = res.json()
             
@@ -89,7 +89,7 @@ def create_media_note(title: str, media_type: str, user_rating, user_review: str
                 media_id = item.get("id")
                 
                 det_url = f"https://api.themoviedb.org/3/{tmdb_type}/{media_id}?api_key={tmdb_key}&language=ru-RU&append_to_response=videos"
-                det_res = requests.get(det_url, proxies=proxies, timeout=10).json()
+                det_res = http_client.get(det_url, proxies=proxies, timeout=10).json()
                 
                 tmdb_rating = round(det_res.get("vote_average", tmdb_rating), 1)
                 
@@ -102,7 +102,7 @@ def create_media_note(title: str, media_type: str, user_rating, user_review: str
                         
                 if not tmdb_trailer_url:
                     en_vid_url = f"https://api.themoviedb.org/3/{tmdb_type}/{media_id}/videos?api_key={tmdb_key}"
-                    en_vids = requests.get(en_vid_url, proxies=proxies, timeout=5).json().get("results", [])
+                    en_vids = http_client.get(en_vid_url, proxies=proxies, timeout=5).json().get("results", [])
                     for v in en_vids:
                         if v.get("site") == "YouTube":
                             tmdb_trailer_url = f"https://www.youtube.com/watch?v={v.get('key')}"

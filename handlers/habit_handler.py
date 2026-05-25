@@ -295,3 +295,100 @@ def get_habit_stats() -> str:
         lines.append(f"• *{habit}*: {days_done} ({total}/{today_idx + 1}д, 🔥{streak})")
 
     return "\n".join(lines)
+
+
+def get_streak(habit_name: str) -> int:
+    """Возвращает текущую длину стрика для привычки (включая сегодня)."""
+    habits = _load_habits_list()
+    if habit_name not in habits:
+        return 0
+    vault_path = get_vault_path()
+    filepath = os.path.join(vault_path, _HABITS_FILE)
+    if not os.path.exists(filepath):
+        return 0
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            content = f.read()
+        completions = _parse_existing_completions(content, habits)
+    except Exception:
+        return 0
+        
+    done = completions.get(habit_name, set())
+    today_idx = datetime.now().weekday()
+    streak = 0
+    for d in range(today_idx, -1, -1):
+        if d in done:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def get_streak_celebration(habit_name: str) -> str:
+    """Возвращает мотивирующую фразу при достижении стрика."""
+    streak = get_streak(habit_name)
+    if streak == 3:
+        return f"🔥 Стрик {streak} дня! Хорошее начало!"
+    elif streak == 7:
+        return f"🏆 Неделя подряд! Ты машина! ({streak} дн.)"
+    elif streak == 14:
+        return f"🌟 2 недели непрерывно! Это уже привычка! ({streak} дн.)"
+    elif streak == 30:
+        return f"👑 МЕСЯЦ! Это настоящая дисциплина! ({streak} дн.)"
+    else:
+        return f"🔥 Стрик: {streak} дн."
+
+
+def get_habits_today_status() -> tuple[list[str], list[str]]:
+    """
+    Возвращает (completed_habits, uncompleted_habits) на сегодняшний день.
+    """
+    habits = _load_habits_list()
+    if not habits:
+        return [], []
+        
+    vault_path = get_vault_path()
+    filepath = os.path.join(vault_path, _HABITS_FILE)
+    today_idx = datetime.now().weekday()
+    
+    completed = []
+    uncompleted = []
+    
+    if os.path.exists(filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                content = f.read()
+            completions = _parse_existing_completions(content, habits)
+        except Exception:
+            completions = {}
+    else:
+        completions = {}
+        
+    for h in habits:
+        done_days = completions.get(h, set())
+        if today_idx in done_days:
+            completed.append(h)
+        else:
+            uncompleted.append(h)
+            
+    return completed, uncompleted
+
+
+def send_habits_check_menu(bot, chat_id: int, edit_message_id: int = None):
+    """Отправляет меню для быстрой отметки невыполненных привычек."""
+    completed, uncompleted = get_habits_today_status()
+    
+    if not uncompleted:
+        text = "🎉 *Все привычки на сегодня выполнены! Ты супер!* 🔥"
+        keyboard = {"inline_keyboard": [[{"text": "🏠 Главное меню", "callback_data": "menu:main"}]]}
+    else:
+        text = "🔥 *Сегодня ещё не отмечено:*\n\nНажмите кнопку, чтобы отметить:"
+        keyboard = {"inline_keyboard": []}
+        for h in uncompleted:
+            keyboard["inline_keyboard"].append([{"text": f"✅ {h}", "callback_data": f"habit_check:{h}"}])
+        keyboard["inline_keyboard"].append([{"text": "🏠 Главное меню", "callback_data": "menu:main"}])
+        
+    if edit_message_id:
+        bot.edit_message(chat_id, edit_message_id, text, reply_markup=keyboard)
+    else:
+        bot.send_message(chat_id, text, reply_markup=keyboard)

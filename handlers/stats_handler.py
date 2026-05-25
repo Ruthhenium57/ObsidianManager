@@ -14,18 +14,20 @@ from utils.audit import _DB_PATH
 
 logger = logging.getLogger(__name__)
 
-def parse_finance_records(days_limit: int) -> tuple[float, float, dict[str, float]]:
+def parse_finance_records(days_limit: int) -> tuple[float, float, float, float, dict[str, float]]:
     """
     Парсит 01_Finance.md напрямую регулярными выражениями.
-    Возвращает (доходы, расходы, расходы_по_категориям).
+    Возвращает (доходы, расходы, дал_в_долг, взял_в_долг, расходы_по_категориям).
     """
     finance_path = os.path.join(get_vault_path(), "01_Finance.md")
     total_income = 0.0
     total_expense = 0.0
+    total_lent = 0.0
+    total_borrowed = 0.0
     category_expenses = {}
 
     if not os.path.exists(finance_path):
-        return total_income, total_expense, category_expenses
+        return total_income, total_expense, total_lent, total_borrowed, category_expenses
 
     limit_date = date.today() - timedelta(days=days_limit)
 
@@ -65,11 +67,15 @@ def parse_finance_records(days_limit: int) -> tuple[float, float, dict[str, floa
 
             if tx_type == "Доход":
                 total_income += byn_val
-            elif tx_type == "Расход":
+            elif tx_type in ("Расход", "Рассрочка", "Подписка"):
                 total_expense += byn_val
                 category_expenses[tx_cat] = category_expenses.get(tx_cat, 0.0) + byn_val
+            elif tx_type == "Дал_в_долг":
+                total_lent += byn_val
+            elif tx_type == "Взял_в_долг":
+                total_borrowed += byn_val
 
-    return total_income, total_expense, category_expenses
+    return total_income, total_expense, total_lent, total_borrowed, category_expenses
 
 
 def parse_health_records(days_limit: int) -> dict:
@@ -220,8 +226,8 @@ def generate_stats_report(days: int) -> tuple[str, str | None]:
         (text_message, chart_image_path_or_none)
     """
     # 1. Финансы
-    income, expense, category_expenses = parse_finance_records(days)
-    balance = income - expense
+    income, expense, lent, borrowed, category_expenses = parse_finance_records(days)
+    balance = (income + borrowed) - (expense + lent)
     sign = "+" if balance >= 0 else ""
     
     # Генерация диаграммы
@@ -244,8 +250,13 @@ def generate_stats_report(days: int) -> tuple[str, str | None]:
         "💰 *Финансы*",
         f"🟢 Доходы: `{income:.2f} BYN`",
         f"🔴 Расходы: `{expense:.2f} BYN`",
-        f"📊 Баланс: `{sign}{balance:.2f} BYN`",
     ]
+    if lent > 0:
+        lines.append(f"🤝 Дано в долг: `{lent:.2f} BYN`")
+    if borrowed > 0:
+        lines.append(f"💸 Взято в долг: `{borrowed:.2f} BYN`")
+        
+    lines.append(f"📊 Баланс на руках: `{sign}{balance:.2f} BYN`")
 
     # Детализация по категориям расходов
     if category_expenses and expense > 0:
@@ -286,7 +297,7 @@ def generate_weekly_report() -> str:
     """
     Генерирует текстовый еженедельный дайджест успехов за последние 7 дней.
     """
-    income, expense, category_expenses = parse_finance_records(7)
+    income, expense, lent, borrowed, category_expenses = parse_finance_records(7)
     pending, completed, created = parse_task_stats(7)
     health = parse_health_records(7)
     
@@ -303,8 +314,13 @@ def generate_weekly_report() -> str:
         "\n💸 *Финансовый баланс:*",
         f"• Всего потрачено: `{expense:.2f} BYN`",
         f"• Общий доход: `{income:.2f} BYN`",
-        f"• Чистый баланс: `{(income - expense):+.2f} BYN`",
     ])
+    if lent > 0:
+        lines.append(f"• Дано в долг: `{lent:.2f} BYN`")
+    if borrowed > 0:
+        lines.append(f"• Взято в долг: `{borrowed:.2f} BYN`")
+
+    lines.append(f"• Чистый баланс на руках: `{(income + borrowed - expense - lent):+.2f} BYN`")
 
     if category_expenses and expense > 0:
         sorted_cats = sorted(category_expenses.items(), key=lambda x: x[1], reverse=True)

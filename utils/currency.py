@@ -23,8 +23,9 @@ def get_byn_rate(currency_code: str) -> float:
         return _cache[currency]
 
     try:
+        from utils import http_client
         url = f"https://api.nbrb.by/exrates/rates/{currency}?parammode=2"
-        res = requests.get(url, timeout=5)
+        res = http_client.get(url, timeout=5)
         res.raise_for_status()
         data = res.json()
         rate = data.get("Cur_OfficialRate", 1.0) / data.get("Cur_Scale", 1)

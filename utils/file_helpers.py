@@ -251,3 +251,35 @@ def get_recent_movies(limit: int = 5) -> list[dict]:
             continue
 
     return movies
+
+
+def get_expenses_today() -> float:
+    """Возвращает сумму расходов в BYN за сегодняшний день."""
+    import time
+    finance_path = full_path("01_Finance.md")
+    if not os.path.exists(finance_path):
+        return 0.0
+        
+    today_str = time.strftime("%Y-%m-%d")
+    total = 0.0
+    try:
+        with open(finance_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if today_str not in line:
+                    continue
+                if "#finance" not in line:
+                    continue
+                
+                # Ищем [type:: Расход]
+                type_match = re.search(r'\[type::\s*([^\]]+)\]', line)
+                if type_match and type_match.group(1).strip() == "Расход":
+                    # Ищем [byn:: <сумма>]
+                    byn_match = re.search(r'\[byn::\s*([^\]]+)\]', line)
+                    if byn_match:
+                        try:
+                            total += float(byn_match.group(1).strip())
+                        except ValueError:
+                            pass
+    except Exception:
+        pass
+    return total

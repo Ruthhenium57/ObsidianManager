@@ -118,6 +118,52 @@ class TrackHealthAction(BaseModel):
     reply: str = Field(default="", description="Ответ пользователю")
 
 
+class AddReminderAction(BaseModel):
+    """Добавление напоминания."""
+    action: Literal["add_reminder"]
+    text: str = Field(description="О чём напомнить (чётко и кратко)")
+    raw_time: str = Field(description="Фраза времени из запроса")
+    reply: str = Field(default="", description="Ответ пользователю")
+
+
+class AddBookmarkAction(BaseModel):
+    """Сохранение закладки/ссылки."""
+    action: Literal["add_bookmark"]
+    url: str = Field(description="Полная ссылка (URL)")
+    title: str = Field(default="", description="Название ресурса")
+    description: str = Field(default="", description="Краткое описание")
+    tags: list[str] = Field(default_factory=list, description="Теги")
+    category: str = Field(default="Прочее", description="Категория")
+    reply: str = Field(default="", description="Ответ пользователю")
+
+
+class AddBookAction(BaseModel):
+    """Добавление или обновление статуса книги."""
+    action: Literal["add_book"]
+    title: str = Field(description="Название книги")
+    author: str = Field(default="", description="Автор книги")
+    status: str = Field(default="В планах", description="Статус")
+    rating: int = Field(default=0, ge=0, le=10, description="Оценка от 1 до 10")
+    review: str = Field(default="", description="Краткий отзыв")
+    genre: str = Field(default="", description="Жанр книги")
+    tags: list[str] = Field(default_factory=list, description="Теги")
+    reply: str = Field(default="", description="Ответ пользователю")
+
+
+class LogHabitAction(BaseModel):
+    """Отметка о выполнении привычки сегодня."""
+    action: Literal["log_habit"]
+    habit: str = Field(description="Название привычки")
+    reply: str = Field(default="", description="Ответ пользователю")
+
+
+class AddHabitAction(BaseModel):
+    """Добавление новой привычки в список."""
+    action: Literal["add_habit"]
+    habit: str = Field(description="Название новой привычки")
+    reply: str = Field(default="", description="Ответ пользователю")
+
+
 # ─── Validation ─────────────────────────────────────────────
 
 # Маппинг action -> модель
@@ -128,6 +174,11 @@ ACTION_MODELS: dict[str, type[BaseModel]] = {
     "write_to_file": WriteToFileAction,
     "ask_llm": AskLLMAction,
     "track_health": TrackHealthAction,
+    "add_reminder": AddReminderAction,
+    "add_bookmark": AddBookmarkAction,
+    "add_book": AddBookAction,
+    "log_habit": LogHabitAction,
+    "add_habit": AddHabitAction,
 }
 
 

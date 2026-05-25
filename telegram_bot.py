@@ -3,7 +3,7 @@
 Поддержка inline-кнопок и callback queries.
 """
 import os
-import requests
+from utils import http_client
 import logging
 import time
 
@@ -44,7 +44,7 @@ class TelegramBot:
         """
         offset = self.get_offset()
         try:
-            resp = requests.get(
+            resp = http_client.get(
                 f"{self.base_url}/getUpdates",
                 params={
                     "offset": offset + 1,
@@ -72,7 +72,7 @@ class TelegramBot:
             if reply_markup:
                 payload["reply_markup"] = reply_markup
 
-            resp = requests.post(f"{self.base_url}/sendMessage", json=payload)
+            resp = http_client.post(f"{self.base_url}/sendMessage", json=payload)
             data = resp.json()
             if data.get("ok"):
                 return data["result"]
@@ -96,14 +96,14 @@ class TelegramBot:
             if reply_markup:
                 payload["reply_markup"] = reply_markup
 
-            requests.post(f"{self.base_url}/editMessageText", json=payload)
+            http_client.post(f"{self.base_url}/editMessageText", json=payload)
         except Exception as e:
             logger.error(f"editMessageText error: {e}")
 
     def delete_message(self, chat_id: int, message_id: int):
         """Удаляет сообщение."""
         try:
-            requests.post(
+            http_client.post(
                 f"{self.base_url}/deleteMessage",
                 json={
                     "chat_id": chat_id,
@@ -137,7 +137,7 @@ class TelegramBot:
                               show_alert: bool = False):
         """Отвечает на callback query (подтверждение нажатия кнопки)."""
         try:
-            requests.post(
+            http_client.post(
                 f"{self.base_url}/answerCallbackQuery",
                 json={
                     "callback_query_id": callback_query_id,
@@ -155,7 +155,7 @@ class TelegramBot:
         """Отправляет фото из файла."""
         try:
             with open(photo_path, "rb") as f:
-                resp = requests.post(
+                resp = http_client.post(
                     f"{self.base_url}/sendPhoto",
                     data={"chat_id": chat_id, "caption": caption, "parse_mode": parse_mode},
                     files={"photo": f}
@@ -176,7 +176,7 @@ class TelegramBot:
         """Скачивает файл по file_id из Telegram."""
         try:
             # Получаем file_path
-            resp = requests.get(f"{self.base_url}/getFile", params={"file_id": file_id})
+            resp = http_client.get(f"{self.base_url}/getFile", params={"file_id": file_id})
             data = resp.json()
             if not data.get("ok"):
                 logger.error(f"getFile error: {data}")
@@ -186,7 +186,7 @@ class TelegramBot:
             download_url = f"https://api.telegram.org/file/bot{self.token}/{file_path}"
 
             # Скачиваем
-            file_resp = requests.get(download_url, timeout=30)
+            file_resp = http_client.get(download_url, timeout=30)
             os.makedirs(os.path.dirname(save_path), exist_ok=True)
             with open(save_path, "wb") as f:
                 f.write(file_resp.content)
@@ -202,12 +202,15 @@ class TelegramBot:
     def set_commands(self):
         """Регистрирует slash-команды в меню Telegram."""
         commands = [
+            {"command": "menu",      "description": "🏠 Главное меню-дашборд"},
+            {"command": "spend",     "description": "💸 Быстрая трата"},
             {"command": "search",    "description": "🔍 Поиск по заметкам"},
             {"command": "tasks",     "description": "📋 Незавершённые задачи"},
             {"command": "finance",   "description": "💰 Финансовая сводка"},
             {"command": "movies",    "description": "🎬 Последние фильмы"},
             {"command": "books",     "description": "📚 Трекер книг"},
             {"command": "habits",    "description": "🔥 Привычки этой недели"},
+            {"command": "sync",      "description": "🔄 Синхронизировать с Git"},
             {"command": "reminders", "description": "⏰ Предстоящие напоминания"},
             {"command": "bookmarks", "description": "🔖 Закладки"},
             {"command": "digest",    "description": "📋 Дневной дайджест"},
@@ -218,7 +221,7 @@ class TelegramBot:
             {"command": "help",      "description": "❓ Список команд"},
         ]
         try:
-            requests.post(
+            http_client.post(
                 f"{self.base_url}/setMyCommands",
                 json={"commands": commands}
             )

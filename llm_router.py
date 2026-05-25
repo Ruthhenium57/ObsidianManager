@@ -3,9 +3,11 @@ LLM-маршрутизатор: классификация запросов че
 """
 import json
 import re
-import requests
+import time
+from collections import OrderedDict
 import logging
 
+from utils import http_client
 from config import (
     get_openrouter_key, get_llm_model, get_llm_temperature,
     get_default_file, get_available_tags, get_vault_path
@@ -16,6 +18,77 @@ from utils.embeddings import get_context_for_query, invalidate_index
 from models import validate_llm_response
 
 logger = logging.getLogger(__name__)
+
+
+# ─── Circuit Breaker & LRU TTL Cache ──────────────────────────
+
+class CircuitBreaker:
+    """Паттерн Circuit Breaker для защиты от сбоев моделей OpenRouter."""
+    def __init__(self, failure_threshold: int = 3, recovery_time: int = 300):
+        self.failure_threshold = failure_threshold
+        self.recovery_time = recovery_time  # 5 минут по умолчанию
+        self.state = "CLOSED"  # CLOSED, OPEN, HALF-OPEN
+        self.failures = []
+        self.last_state_change = time.time()
+
+    def record_failure(self):
+        now = time.time()
+        self.failures.append(now)
+        self.failures = [f for f in self.failures if now - f < self.recovery_time]
+        
+        if len(self.failures) >= self.failure_threshold:
+            if self.state != "OPEN":
+                self.state = "OPEN"
+                self.last_state_change = now
+                logger.warning(f"Circuit Breaker переключён в состояние OPEN. Блокировка на {self.recovery_time}с.")
+
+    def record_success(self):
+        self.failures = []
+        if self.state != "CLOSED":
+            self.state = "CLOSED"
+            self.last_state_change = time.time()
+            logger.info("Circuit Breaker восстановлен в CLOSED состояние.")
+
+    def can_attempt(self) -> bool:
+        now = time.time()
+        if self.state == "OPEN":
+            if now - self.last_state_change > self.recovery_time:
+                self.state = "HALF-OPEN"
+                self.last_state_change = now
+                logger.info("Circuit Breaker перешёл в HALF-OPEN, пробуем один запрос.")
+                return True
+            return False
+        return True
+
+
+class LRUTTLCache:
+    """Простой LRU кэш со временем жизни записи (TTL) в секундах."""
+    def __init__(self, maxsize: int = 100, ttl_seconds: int = 120):
+        self.maxsize = maxsize
+        self.ttl_seconds = ttl_seconds
+        self.cache = OrderedDict()
+
+    def get(self, key):
+        if key not in self.cache:
+            return None
+        val, ts = self.cache[key]
+        if time.time() - ts > self.ttl_seconds:
+            self.cache.pop(key)
+            return None
+        self.cache.move_to_end(key)
+        return val
+
+    def set(self, key, value):
+        if key in self.cache:
+            self.cache.pop(key)
+        elif len(self.cache) >= self.maxsize:
+            self.cache.popitem(last=False)
+        self.cache[key] = (value, time.time())
+
+
+# Глобальные инстансы кэша и брейкеров по моделям
+_route_cache = LRUTTLCache(maxsize=100, ttl_seconds=120)
+_model_breakers: dict[str, CircuitBreaker] = {}
 
 
 def extract_json_from_llm(text: str) -> list:
@@ -55,7 +128,7 @@ def extract_json_from_llm(text: str) -> list:
 
 
 def build_system_prompt() -> str:
-    """Строит системный промпт для LLM-маршрутизатора."""
+    """Строит системный промпт для LLM-маршрутизатора с few-shot примерами."""
     files_list = "\n".join(get_files_with_context())
     default_file = get_default_file()
     tags = get_available_tags()
@@ -117,7 +190,6 @@ def build_system_prompt() -> str:
   "tags": ["#tag1", "#tag2"],
   "subtasks": ["подзадача1", "подзадача2"]
 }}
-
 
 ---
 ДЕЙСТВИЕ 4: ЗАПИСЬ В ФАЙЛ (write_to_file)
@@ -205,10 +277,96 @@ def build_system_prompt() -> str:
   "reply": "..."
 }}
 
-
 ---
 ВО ВСЕХ ДЕЙСТВИЯХ ОБЯЗАТЕЛЬНО ВОЗВРАЩАЙ ПОЛЕ "reply":
-"reply": "Краткий дружелюбный комментарий на русском (1-2 предложения) о том, что ты сделал. Например: 'Добавил фильм Интерстеллар в планы' или 'Записал трату 500 рублей на продукты'."
+"reply": "Эмоциональный, дружелюбный, живой и персонализированный комментарий на русском языке с использованием уместных эмодзи (1-2 предложения). Будь классным цифровым ассистентом, подними настроение пользователю, подбодри его или пошути в тему!"
+
+---
+FEW-SHOT ПРИМЕРЫ ДЛЯ ТОЧНОЙ МАРШРУТИЗАЦИИ:
+
+1. Запрос: "посмотрел фильм Дюна 2 в кинотеатре, 10 из 10, шедевр!"
+Ответ:
+{{
+  "action": "add_media",
+  "title": "Дюна: Часть вторая",
+  "media_type": "movie",
+  "rating": 10,
+  "review": "Шедевр!",
+  "status": "Завершено",
+  "reply": "Добавил Дюну 2 в твою кинотеку! 🎬 Оценка 10/10 — это мощно! 🚀"
+}}
+
+2. Запрос: "купил кофе за 6.5 рублей"
+Ответ:
+{{
+  "action": "finance",
+  "fin_type": "Расход",
+  "category": "Еда",
+  "amount": 6.5,
+  "currency": "BYN",
+  "counterparty": "",
+  "description": "кофе",
+  "reply": "Записал 6.50 BYN на кофе! ☕️ Приятного кофепития! 😊"
+}}
+
+3. Запрос: "надо завтра сделать генеральную уборку: 1. Помыть пол 2. Протереть пыль"
+Ответ:
+{{
+  "action": "add_task",
+  "task_text": "сделать генеральную уборку",
+  "target_file": "{default_file}",
+  "raw_time": "завтра",
+  "recurrence": null,
+  "tags": ["#todo"],
+  "subtasks": ["Помыть пол", "Протереть пыль"],
+  "reply": "Добавил задачу по уборке и расписал подзадачи! 🧹 Чистота — залог здоровья! 😉"
+}}
+
+4. Запрос: "напомни позвонить врачу в 16:30"
+Ответ:
+{{
+  "action": "add_reminder",
+  "text": "позвонить врачу",
+  "raw_time": "в 16:30",
+  "reply": "Понял! ⏰ Напомню позвонить врачу сегодня в 16:30! Будь здоров! 🏥"
+}}
+
+5. Запрос: "начал читать книгу Чистый код Роберта Мартина"
+Ответ:
+{{
+  "action": "add_book",
+  "title": "Чистый код",
+  "author": "Роберт Мартин",
+  "status": "Читаю",
+  "rating": 0,
+  "review": "",
+  "genre": "Разработка",
+  "tags": ["#Nonfiction"],
+  "reply": "Отличный выбор! 📚 Добавил 'Чистый код' в процесс чтения. Пусть код пишется легко! 💻"
+}}
+
+6. Запрос: "сделал зарядку сегодня утром"
+Ответ:
+{{
+  "action": "log_habit",
+  "habit": "Спорт",
+  "reply": "Зарядка выполнена! 🤸‍♂️ Отличное начало дня, так держать! 🔥"
+}}
+
+7. Запрос: "почему небо голубое?"
+Ответ:
+{{
+  "action": "ask_llm",
+  "question": "почему небо голубое?",
+  "context_files": [],
+  "reply": "Свет рассеивается в атмосфере Земли, и голубой свет рассеивается сильнее всего. 🌌 Хочешь подробнее?"
+}}
+
+---
+НЕГАТИВНЫЕ ПРИМЕРЫ (КАК ДЕЛАТЬ НЕЛЬЗЯ):
+- НЕ выдумывай теги, которых нет в списке tags!
+- НЕ путай "напомни..." (add_reminder) и "добавить задачу..." (add_task).
+- НЕ используй "write_to_file" для финансовых трат или конкретных задач! Используй строго специализированные action.
 
 ЕСЛИ В ЗАПРОСЕ НЕСКОЛЬКО ЗАДАЧ/ДЕЙСТВИЙ, ВЫВЕДИ НЕСКОЛЬКО JSON-ОБЪЕКТОВ (ПОДРЯД ИЛИ В МАССИВЕ).
 ВЫВОД СТРОГО В ФОРМАТЕ JSON. Никакого текста до или после JSON.
@@ -219,9 +377,9 @@ def build_system_prompt() -> str:
 
 # Фоллбек модели — если первая недоступна
 _FALLBACK_MODELS = [
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "deepseek/deepseek-v4-flash:free",
+    "google/gemma-2-9b-it:free",
+    "qwen/qwen-2.5-7b-instruct:free",
+    "meta-llama/llama-3-8b-instruct:free",
 ]
 
 
@@ -230,19 +388,12 @@ def _call_openrouter(messages: list[dict], model: str,
                      json_mode: bool = False,
                      timeout: int = 60) -> str | None:
     """
-    Базовый HTTP-вызов к OpenRouter. Возвращает текст ответа или None.
-
-    Args:
-        messages:    OpenAI-формат сообщений
-        model:       ID модели на OpenRouter
-        temperature: Температура
-        json_mode:   Активировать response_format: json_object
-        timeout:     Таймаут в секундах
+    Базовый HTTP-вызов к OpenRouter через единый http_client.
     """
     headers = {
         "Authorization": f"Bearer {get_openrouter_key()}",
-        "HTTP-Referer": "https://github.com/ObsidianManager",
-        "X-Title": "Obsidian Manager",
+        "HTTP-Referer": "https://github.com/ObsidianStorage",
+        "X-Title": "Obsidian Storage Manager",
         "Content-Type": "application/json",
     }
     payload: dict = {
@@ -254,7 +405,7 @@ def _call_openrouter(messages: list[dict], model: str,
         payload["response_format"] = {"type": "json_object"}
 
     try:
-        resp = requests.post(
+        resp = http_client.post(
             "https://openrouter.ai/api/v1/chat/completions",
             headers=headers,
             json=payload,
@@ -274,16 +425,25 @@ def _call_with_fallback(messages: list[dict],
                         temperature: float = 0.1,
                         json_mode: bool = False) -> str | None:
     """
-    Попытка через первичную модель, затем fallback-цепочку.
+    Попытка через первичную модель, затем fallback-цепочку с проверкой Circuit Breaker.
     """
     primary = get_llm_model()
     for model in [primary] + _FALLBACK_MODELS:
+        breaker = _model_breakers.setdefault(model, CircuitBreaker())
+        if not breaker.can_attempt():
+            logger.warning(f"Circuit Breaker: пропуск модели {model} (состояние OPEN/ошибки)")
+            continue
+
         result = _call_openrouter(messages, model, temperature, json_mode)
         if result:
+            breaker.record_success()
             if model != primary:
-                logger.info(f"Used fallback model: {model}")
+                logger.info(f"Использована fallback-модель: {model}")
             return result
-    logger.error("All models failed")
+        else:
+            breaker.record_failure()
+            
+    logger.error("Все модели OpenRouter вернули ошибку.")
     return None
 
 
@@ -292,46 +452,76 @@ def _call_with_fallback(messages: list[dict],
 def route_query(user_query: str, chat_id: int | None = None) -> list:
     """
     Отправляет запрос пользователя в LLM и возвращает структурированный ответ.
-
-    Args:
-        user_query: Текст пользователя
-        chat_id:    ID чата для сохранения контекста разговора
+    С авто-retry до 2 раз в случае пустого/невалидного ответа.
     """
+    # ─── D3: Fast Patterns ───
+    from utils.fast_patterns import match_fast_patterns
+    fast_match = match_fast_patterns(user_query)
+    if fast_match:
+        logger.info(f"Fast pattern matched: {fast_match}")
+        if chat_id is not None:
+            add_user_message(chat_id, user_query)
+        return fast_match
+
+    # ─── LRU Cache Check ───
+    cached_val = _route_cache.get(user_query)
+    if cached_val is not None:
+        logger.info(f"LRU Cache hit for query: {user_query}")
+        if chat_id is not None:
+            add_user_message(chat_id, user_query)
+        return cached_val
+
+    import time
     messages = [
         {"role": "system", "content": build_system_prompt()},
         {"role": "user",   "content": f"Запрос: {user_query}"},
     ]
 
-    # ─ 4.4 JSON mode — принудительно JSON-вывод ─
-    # ─ 4.3 Fallback модели если первая недоступна ─
-    result_text = _call_with_fallback(
-        messages,
-        temperature=get_llm_temperature(),
-        json_mode=True,
-    )
+    for attempt in range(3):
+        result_text = _call_with_fallback(
+            messages,
+            temperature=get_llm_temperature(),
+            json_mode=True,
+        )
 
-    if not result_text:
-        return []
+        if not result_text:
+            if attempt < 2:
+                time.sleep(1)
+                continue
+            return []
 
-    logger.info(f"LLM raw: {result_text[:200]}")
+        logger.info(f"LLM raw (попытка {attempt+1}): {result_text[:200]}")
 
-    # Сохраняем сообщение пользователя в историю
-    if chat_id is not None:
-        add_user_message(chat_id, user_query)
+        parsed_list = extract_json_from_llm(result_text)
+        validated = []
+        for item in parsed_list:
+            model = validate_llm_response(item)
+            if model is not None:
+                validated.append(model.model_dump(mode="json"))
+            elif item.get("action"):
+                validated.append(item)
 
-    parsed_list = extract_json_from_llm(result_text)
-    if parsed_list:
-        logger.info(f"LLM actions: {len(parsed_list)}")
+        if validated:
+            if chat_id is not None:
+                add_user_message(chat_id, user_query)
+            logger.info(f"LLM actions: {len(validated)}")
+            # ─── Save to LRU Cache ───
+            _route_cache.set(user_query, validated)
+            return validated
+            
+        # Если ответ невалидный, добавляем умное наставление для следующей попытки
+        if attempt < 2:
+            logger.warning(f"Попытка {attempt+1} вернула невалидный JSON. Запуск авто-ретрая...")
+            messages.append({"role": "assistant", "content": result_text})
+            messages.append({
+                "role": "user",
+                "content": "ВАЖНО: Предыдущий ответ был невалидным или не содержал правильного поля 'action'. "
+                           "Убедись, что возвращаешь валидный JSON с корректной структурой и обязательными полями. "
+                           "Не пиши никакого лишнего текста, только JSON."
+            })
+            time.sleep(1)
 
-    validated = []
-    for item in parsed_list:
-        model = validate_llm_response(item)
-        if model is not None:
-            validated.append(model.model_dump(mode="json"))
-        elif item.get("action"):
-            validated.append(item)
-
-    return validated
+    return []
 
 
 # ─── ask_llm_direct ──────────────────────────────────────

@@ -110,7 +110,7 @@ def get_openrouter_key() -> str:
     return load_config()["llm"]["openrouter_api_key"]
 
 def get_llm_model() -> str:
-    return load_config()["llm"].get("model", "nvidia/nemotron-3-super-120b-a12b:free")
+    return load_config()["llm"].get("model", "google/gemma-2-9b-it:free")
 
 def get_llm_temperature() -> float:
     return load_config()["llm"].get("temperature", 0.1)
